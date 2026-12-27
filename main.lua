@@ -1102,6 +1102,7 @@ local function parse_album_item(v)
     Title = title,
     Author = editorial(v) and "Яндекс Музыка" or author,
     Count = track_count_label(v.trackCount),
+    Single = v.type == "single",
     Year = (year and year > 0) and tostring(math.floor(year)) or "",
     Art = art,
     Thumb = art,
@@ -2021,6 +2022,56 @@ local function parse_playlist_id(raw_id)
   return nil, nil
 end
 
+-- «альбом Группа крови», «альбом группы Кино», «Кино альбом Группа крови» → что искать среди альбомов.
+-- «группы» остаётся: с ним поиск находит КИНО, а по одному «кино» — чужие синглы.
+-- nil — альбом не просили («песню из альбома …», «трек альбом»).
+local function album_query(q)
+  local n = " " .. norm(q):gsub("%s+", " ") .. " "
+  if not n:find(" альбом ", 1, true) and n:sub(1, 7) ~= " album " then return nil end
+  for _, w in ipairs({ " песн", " трек", " плейлист" }) do
+    if n:find(w, 1, true) then return nil end
+  end
+  local changed = true
+  while changed do
+    changed = false
+    for _, lead in ipairs({ " включи ", " поставь ", " запусти ", " сыграй ", " мне ", " весь ", " целиком ",
+        " альбом ", " album " }) do
+      if n:sub(1, #lead) == lead then
+        n = " " .. n:sub(#lead + 1)
+        changed = true
+      end
+    end
+  end
+  -- в конце слово остаётся: «Чёрный альбом» — это название
+  local head, tail = n:match("^(.-) альбом (.+)$")
+  if head then n = head .. " " .. tail end
+  return trim(n)
+end
+
+local function find_album(query)
+  if query == "" then error("Не указано название альбома") end
+  local albums = api_search(query, 10, "album")
+  local best = albums[1]
+  if not best then error("Не нашёл альбом «" .. query .. "» в Яндекс Музыке") end
+  -- сингл часто назван так же, как альбом; просили альбом
+  if best.Single then
+    for _, al in ipairs(albums) do
+      if not al.Single and norm(al.Title) == norm(best.Title) then return al end
+    end
+  end
+  return best
+end
+
+local function play_album(query, queue_only)
+  local al = find_album(query)
+  local res = play_track_batch(api_album_tracks(al.ID), "album", al.Title,
+    "В альбоме «" .. al.Title .. "» нет доступных треков", false, queue_only)
+  -- ядро произносит Title: «Включил (Яндекс Музыка): альбом «…» — …»
+  res.Title = "альбом «" .. al.Title .. "»" .. (al.Author ~= "" and (" — " .. al.Author) or "")
+  res.Author, res.Art, res.Url = al.Author, al.Art, al.Url
+  return res
+end
+
 -- Треки «коллекции» по id из медиатеки: album:<id>, artist:<id>, chart, owner:kind.
 local function collection_tracks(id)
   id = trim(id)
@@ -2496,6 +2547,10 @@ function music(req)
       local res = play_liked(shuffle, false)
       return ok_reply(attach_account_meta(res, acc))
     end
+    local album = album_query(q)
+    if album then
+      return ok_reply(attach_account_meta(play_album(album, false), acc))
+    end
     local tracks = api_search(q, 1)
     if #tracks == 0 then
       error("Ничего не нашёл в Яндекс Музыке по запросу «" .. q .. "»")
@@ -2510,6 +2565,10 @@ function music(req)
     local id = trim(args.id)
     if id == "" and (q:match("^%d+$") or q:match("^%d+:%d+$")) then
       id = value_id_str(q)
+    end
+    local album = id == "" and album_query(q) or nil
+    if album then
+      return ok_reply(attach_account_meta(play_album(album, true), acc))
     end
     local tr = nil
     if id ~= "" then
